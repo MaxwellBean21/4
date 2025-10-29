@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Snake: Quantum Tunnels</title>
+  <meta name="description" content="Classic snake with an unexpected twist: time‑rewind and shifting wormhole portals."/>
+  <style>
+    :root{
+      --bg:#0b0f16; --panel:#111827; --grid:#0f172a; --snake:#22d3ee; --snake2:#0ea5e9; --food:#f59e0b; --bad:#ef4444; --portalA:#a78bfa; --portalB:#34d399; --text:#e5e7eb;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%}
+    body{margin:0; background:radial-gradient(1000px 700px at 10% -10%, #1f2937 0, transparent 60%), var(--bg); color:var(--text); font-family:Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial}
+    header{display:flex; justify-content:center; padding:12px; position:sticky; top:0; background:linear-gradient(180deg, #0b0f16cc, #0b0f1600); backdrop-filter: blur(6px); border-bottom:1px solid #1f2937}
+    main{display:grid; place-items:center; padding:18px}
+    .hud{display:flex; gap:16px; flex-wrap:wrap; align-items:center; justify-content:center; margin-bottom:12px}
+    .pill{padding:6px 10px; border:1px solid #1f2937; border-radius:999px; background:#0b1220; font-weight:700}
+    .btn{appearance:none; border:1px solid #334155; background:#0b1220; color:var(--text); padding:8px 12px; border-radius:10px; font-weight:800; cursor:pointer}
+    .btn:hover{background:#0f172a}
+    canvas{background:linear-gradient(180deg, #0b1220, #0a1322); border:1px solid #1f2937; border-radius:16px; box-shadow:0 10px 30px rgba(0,0,0,.35)}
+    footer{display:flex; justify-content:center; padding:12px; color:#94a3b8}
+    .legend{max-width:900px; margin:14px auto; padding:12px; border:1px solid #1f2937; border-radius:12px; background:#0b1220}
+    kbd{border:1px solid #334155; background:#0f172a; border-bottom-width:3px; padding:2px 6px; border-radius:6px; font-weight:800}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="hud">
+      <div class="pill">Score: <span id="score">0</span></div>
+      <div class="pill">Best: <span id="best">0</span></div>
+      <div class="pill">Speed: <span id="speed">1x</span></div>
+      <button class="btn" id="pauseBtn">Pause</button>
+      <button class="btn" id="restartBtn">Restart</button>
+      <button class="btn" id="rewindBtn" title="Hold to rewind time">⟲ Rewind</button>
+    </div>
+  </header>
+
+  <main>
+    <canvas id="game" width="640" height="640" aria-label="Snake game canvas" role="img"></canvas>
+    <div class="legend">
+      <strong>Twist:</strong> You can <em>rewind time</em> by holding <kbd>Space</kbd> (or press and hold the ⟲ button). Rewinding consumes your length and score.
+      <br/>Two <em>wormhole portals</em> shift every ~20 seconds. Enter one, exit the other — momentum preserved.
+      <ul>
+        <li><span style="color:var(--food)">●</span> Orange = food (+1 length, +10 pts)</li>
+        <li><span style="color:var(--bad)">●</span> Red = decoy (no points, length -1)</li>
+        <li><span style="color:var(--portalA)">◉</span>/<span style="color:var(--portalB)">◉</span> Portals = teleporters</li>
+      </ul>
+      Controls: <kbd>WASD</kbd>/<kbd>Arrows</kbd> to move, <kbd>Space</kbd> to rewind, <kbd>P</kbd> to pause. Swipe on mobile.
+    </div>
+  </main>
+
+  <footer>Snake: Quantum Tunnels — single‑file HTML5. GitHub Pages‑ready.</footer>
+
+  <script>
+  // --- Game constants --------------------------------------------------------
+  const GRID = 32;           // grid cells per side
+  const CELL = 20;           // pixels per cell (canvas 640x640)
+  const TICK_BASE = 120;     // ms per step at 1x
+  const REWIND_STEPS = 160;  // how many history frames to keep (~20s at 120ms)
+  const PORTAL_INTERVAL = 20000; // ms between portal relocations
+
+  // --- State ----------------------------------------------------------------
+  const st = {
+    dir: {x:1, y:0},
+    nextDir: {x:1, y:0},
+    snake: [{x:8, y:16}],
+    grow: 0,
+    food: {x: 20, y: 16},
+    bad: null,
+    portals: [{x:5,y:5},{x:26,y:26}],
+    score: 0,
+    best: Number(localStorage.getItem('snake-qt-best')||0),
+    speedMult: 1,
+    paused: false,
+    history: [], // stores snapshots for rewind
+    lastPortalMove: performance.now(),
+    lastStepTime: 0,
+  };
+
+  const cvs = document.getElementById('game');
+  const ctx = cvs.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const speedEl = document.getElementById('speed');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const restartBtn = document.getElementById('restartBtn');
+  const rewindBtn = document.getElementById('rewindBtn');
+
+  // --- Helpers ---------------------------------------------------------------
+  const rand = (min, max) => Math.floor(Math.random()*(max-min+1))+min;
+  function placeFree(){
+    let p;
+    do { p = {x:rand(0,GRID-1), y:rand(0,GRID-1)}; }
+    while (st.snake.some(s=>s.x===p.x && s.y===p.y));
+    return p;
+  }
+  function wrap(x){ return (x+GRID)%GRID; }
+
+  function setSpeed(mult){ st.speedMult = Math.max(.5, Math.min(3, mult)); speedEl.textContent = st.speedMult+'x'; }
+
+  function pushHistory(){
+    // keep only every second frame when at 2x/3x speed to keep memory sane
+    const snap = {
+      dir: {...st.dir}, nextDir: {...st.nextDir},
+      snake: st.snake.map(s=>({...s})),
+      grow: st.grow, food: {...st.food}, bad: st.bad? {...st.bad}: null,
+      portals: st.portals.map(p=>({...p})), score: st.score
+    };
+    st.history.push(snap);
+    if (st.history.length > REWIND_STEPS) st.history.shift();
+  }
+  function popHistory(){
+    const snap = st.history.pop();
+    if (!snap) return;
+    st.dir = snap.dir; st.nextDir = snap.nextDir; st.snake = snap.snake; st.grow = snap.grow;
+    st.food = snap.food; st.bad = snap.bad; st.portals = snap.portals; st.score = Math.max(0, snap.score-5); // rewinding costs points
+    scoreEl.textContent = st.score; // immediate update
+  }
+
+  function relocatePortals(){
+    st.portals = [placeFree(), placeFree()];
+    st.lastPortalMove = performance.now();
+  }
+
+  // --- Input ----------------------------------------------------------------
+  const DIRS = { 'ArrowUp':{x:0,y:-1}, 'KeyW':{x:0,y:-1}, 'ArrowDown':{x:0,y:1}, 'KeyS':{x:0,y:1}, 'ArrowLeft':{x:-1,y:0}, 'KeyA':{x:-1,y:0}, 'ArrowRight':{x:1,y:0}, 'KeyD':{x:1,y:0} };
+  addEventListener('keydown', e=>{
+    if (DIRS[e.code]){
+      const d = DIRS[e.code];
+      if (!(d.x === -st.dir.x && d.y === -st.dir.y)) st.nextDir = d;
+    }
+    if (e.code==='Space'){ rewinding = true; e.preventDefault(); }
+    if (e.code==='KeyP'){ st.paused = !st.paused; }
+  });
+  addEventListener('keyup', e=>{ if (e.code==='Space') rewinding = false; });
+
+  // touch / swipe
+  let touchStart=null; addEventListener('touchstart', e=>{ touchStart = e.touches[0]; rewinding = e.touches.length>1; }, {passive:true});
+  addEventListener('touchmove', e=>{
+    if (!touchStart) return; const t = e.touches[0];
+    const dx = t.clientX - touchStart.clientX; const dy = t.clientY - touchStart.clientY;
+    if (Math.abs(dx)+Math.abs(dy) > 24){
+      if (Math.abs(dx) > Math.abs(dy)) st.nextDir = {x: Math.sign(dx), y:0}; else st.nextDir = {x:0, y: Math.sign(dy)};
+      touchStart = t;
+    }
+  }, {passive:true});
+  addEventListener('touchend', e=>{ rewinding = false; touchStart=null; }, {passive:true});
+
+  pauseBtn.onclick = ()=> st.paused = !st.paused;
+  restartBtn.onclick = ()=> reset();
+  let rewinding = false; rewindBtn.onmousedown = ()=> rewinding = true; rewindBtn.onmouseup = ()=> rewinding = false; rewindBtn.onmouseleave = ()=> rewinding = false; rewindBtn.ontouchstart = ()=> { rewinding = true; }; rewindBtn.ontouchend = ()=> { rewinding = false; };
+
+  // --- Mechanics ------------------------------------------------------------
+  function step(){
+    // movement
+    st.dir = st.nextDir;
+    const head = { x: wrap(st.snake[0].x + st.dir.x), y: wrap(st.snake[0].y + st.dir.y) };
+
+    // portals
+    const p0 = st.portals[0], p1 = st.portals[1];
+    if (head.x===p0.x && head.y===p0.y){ head.x = p1.x; head.y = p1.y; }
+    else if (head.x===p1.x && head.y===p1.y){ head.x = p0.x; head.y = p0.y; }
+
+    // self-collision
+    if (st.snake.some(s=>s.x===head.x && s.y===head.y)) return gameOver();
+
+    st.snake.unshift(head);
+    if (st.grow>0) st.grow--; else st.snake.pop();
+
+    // eat
+    if (head.x===st.food.x && head.y===st.food.y){
+      st.grow += 1; st.score += 10; scoreEl.textContent = st.score; st.food = placeFree();
+      // chance to spawn a decoy bad food
+      if (!st.bad && Math.random() < 0.35){ st.bad = placeFree(); }
+    }
+
+    // bad food
+    if (st.bad && head.x===st.bad.x && head.y===st.bad.y){ st.bad = null; if (st.snake.length>1) st.snake.pop(); st.score = Math.max(0, st.score-5); scoreEl.textContent = st.score; }
+
+    // relocate portals on timer
+    if (performance.now() - st.lastPortalMove > PORTAL_INTERVAL) relocatePortals();
+  }
+
+  function gameOver(){
+    st.best = Math.max(st.best, st.score); bestEl.textContent = st.best; localStorage.setItem('snake-qt-best', st.best);
+    // soft reset but keep best
+    reset(true);
+  }
+
+  function reset(keepBest=false){
+    st.dir = {x:1,y:0}; st.nextDir = {x:1,y:0}; st.snake = [{x:8,y:16}]; st.grow=0;
+    st.food = placeFree(); st.bad = null; relocatePortals();
+    if (!keepBest) st.best = Number(localStorage.getItem('snake-qt-best')||0);
+    st.score = 0; scoreEl.textContent = st.score; bestEl.textContent = st.best; setSpeed(1);
+    st.history.length = 0; // clear rewind
+  }
+
+  function draw(){
+    ctx.clearRect(0,0,cvs.width,cvs.height);
+    // grid
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--grid');
+    for(let i=0;i<GRID;i++){
+      for(let j=0;j<GRID;j++){
+        ctx.fillRect(i*CELL, j*CELL, CELL-19, CELL-19); // faint dots
+      }
+    }
+
+    // portals
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--portalA');
+    ctx.beginPath(); ctx.arc(st.portals[0].x*CELL+CELL/2, st.portals[0].y*CELL+CELL/2, CELL*0.4, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--portalB');
+    ctx.beginPath(); ctx.arc(st.portals[1].x*CELL+CELL/2, st.portals[1].y*CELL+CELL/2, CELL*0.4, 0, Math.PI*2); ctx.fill();
+
+    // food
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--food');
+    ctx.fillRect(st.food.x*CELL+3, st.food.y*CELL+3, CELL-6, CELL-6);
+
+    // bad food
+    if (st.bad){ ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--bad'); ctx.fillRect(st.bad.x*CELL+5, st.bad.y*CELL+5, CELL-10, CELL-10); }
+
+    // snake
+    const col1 = getComputedStyle(document.documentElement).getPropertyValue('--snake');
+    const col2 = getComputedStyle(document.documentElement).getPropertyValue('--snake2');
+    st.snake.forEach((s, i)=>{
+      const t = i/(st.snake.length-1||1);
+      ctx.fillStyle = i%2? col2 : col1;
+      ctx.fillRect(s.x*CELL+2, s.y*CELL+2, CELL-4, CELL-4);
+    });
+  }
+
+  // --- Game loop with time control -----------------------------------------
+  let acc = 0; let last = performance.now();
+  function loop(now){
+    const dt = now - last; last = now; if (st.paused) { draw(); return requestAnimationFrame(loop); }
+    const tick = TICK_BASE / st.speedMult;
+
+    // record history even when not stepping so rewind is smooth
+    pushHistory();
+
+    if (rewinding){
+      // rewind ~2x speed visually
+      for (let i=0;i<2;i++) popHistory();
+      // cost: shorten length slightly over time
+      if (st.snake.length>1 && Math.random()<0.3) st.snake.pop();
+      draw();
+      return requestAnimationFrame(loop);
+    }
+
+    acc += dt;
+    while (acc >= tick){ step(); acc -= tick; }
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // start
+  reset();
+  requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
